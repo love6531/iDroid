@@ -328,6 +328,14 @@ jobs:
 
       - name: APK
         id: apk
+        # fork build: the fork was made from the default branch only, so its clone has no tags
+        # for git describe to name the version, and a pull-request run checks out the PR's merge
+        # commit while a dispatch run checks out the branch, so the commit count differs: name
+        # and code are given here, and the same code every build keeps each installable over
+        # the last one.
+        env:
+          VERSION_NAME: 0.10.02
+          VERSION_CODE: 1100
         run: |
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
