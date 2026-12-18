@@ -85,6 +85,7 @@ final class Kernel {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) {
             if (Device.current(c).wifiBridge()) WifiLink.start(c);
+            if (Device.current(c).ios()) HostBluetooth.start(c);
             return State.RUNNING;
         }
         gpuRequired = false;
@@ -104,11 +105,13 @@ final class Kernel {
                     reattachBoot = ++generation;
                 }
                 WifiLink.start(c);
+                if (current.ios()) HostBluetooth.start(c);
                 watchReattached(c.getApplicationContext(), reattachBoot);
             }
             return State.RUNNING;
         }
         WifiLink.stop();
+        HostBluetooth.stop();
         synchronized (bootLock) {
             killAll();  // what is left of a boot that no longer serves the panel
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
@@ -154,6 +157,10 @@ final class Kernel {
             Keyboard.bootArguments(cmd);
             MouseState.bootArguments(cmd, Mouse.devices());
             Gamepad.bootArguments(cmd);
+        }
+        if (device.ios()) {
+            cmd.add("--bt-socket");
+            cmd.add(HostBluetooth.socketPath(c).getPath());
         }
         // Read once so a change during startup takes effect on the next boot.
         File root = new File(home, "root");
@@ -302,6 +309,7 @@ final class Kernel {
                 WifiLink.start(c);
                 WifiLink.poke();
             }
+            if (device.ios()) HostBluetooth.start(c);
             watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
@@ -443,6 +451,7 @@ final class Kernel {
     static synchronized void switchTo(Context c, Device d) {
         BackgroundService.stop();
         WifiLink.stop();
+        HostBluetooth.stop();
         ExitReport.finish();
         killAll();
         stats = null;
@@ -497,6 +506,7 @@ final class Kernel {
         AndroidFolder.stop(d);
         if (d == Device.current(c)) {
             WifiLink.stop();
+            HostBluetooth.stop();
             switchTo(c, d);
         }
         File home = d.home(c), trash = trash(c);
@@ -690,11 +700,17 @@ final class Kernel {
                     stillCurrentProcess = (process == p);
                     if (stillCurrentProcess) process = null;
                 }
-                if (stillCurrentProcess) WifiLink.stop();
+                if (stillCurrentProcess) {
+                    WifiLink.stop();
+                    HostBluetooth.stop();
+                }
                 return;
             }
             if (unexpectedExit) {
-                report(boot, WifiLink::stop);
+                report(boot, () -> {
+                    WifiLink.stop();
+                    HostBluetooth.stop();
+                });
                 return;  // killed, crashed, or stopped by the app: the boot watcher's to report
             }
             shutdown();
@@ -769,6 +785,7 @@ final class Kernel {
                         ++generation;
                     }
                     WifiLink.stop();
+                    HostBluetooth.stop();
                     return;
                 }
             }
@@ -781,6 +798,7 @@ final class Kernel {
     static synchronized void shutdown() {
         BackgroundService.stop();
         WifiLink.stop();
+        HostBluetooth.stop();
         ExitReport.finish();
         TorchLink.turnOff();
         killAll();

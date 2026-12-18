@@ -56,7 +56,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
-          "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
+          "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] [--bt-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
           "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
           "/guest/program [args...]\n");
@@ -103,6 +103,7 @@ int main(int argc, char** argv) {
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
+  const char* bt_socket = nullptr;
   int first_pid = -1;
   bool sileo_enabled = false;
   const char* envs[64];
@@ -186,6 +187,7 @@ int main(int argc, char** argv) {
       k.name[length] = 0;
       i += 6;
     }
+    else if (!strcmp(argv[i], "--bt-socket") && i + 1 < argc) bt_socket = argv[++i];
     else if (!strcmp(argv[i], "--serial") && i + 1 < argc) iokit::set_serial(argv[++i]);
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing of its own, so Core
@@ -324,6 +326,7 @@ int main(int argc, char** argv) {
   wifi::init();
   torch::init();  // before the first fork: shared torch state and requests
   if (wifi_socket) wifi::enable();
+  if (bt_socket) trap::set_bt_socket(bt_socket);
   // Start host link listeners before the rest of kernel setup so Android providers
   // connect and send their initial reports while IOKit, IPC, GPU, and VM initialize.
   const bool wait_battery = battery_socket && hostlink::serve_battery(battery_socket);
