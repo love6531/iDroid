@@ -33,8 +33,6 @@ final class Kernel {
     private static volatile String activeMacPanelSpec;
     private static volatile File lastMacPanelFile;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
-    private static final String AVC_DECODER = "--avc-decoder";
-    private static final String HEVC_DECODER = "--hevc-decoder";
     private static VideoDecoderLink video;  // owned by this boot, not by an Activity
     private static boolean shuttingDown;  // terminal for this app process, guarded by Kernel.class
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
@@ -74,7 +72,7 @@ final class Kernel {
         if (DownloadService.running())
             throw new IOException(c.getString(R.string.settings_device_busy));
         if (Installer.busy())
-            throw new IOException(c.getString(R.string.settings_delete_system_installing));
+            throw new IOException(c.getString(Installer.busyMessage()));
         // Safe mode draws on the CPU: a way around a GPU setting that went wrong, not a way
         // to run iOS where the GPU cannot draw for it.
         if (!Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).cpuRendering())
@@ -86,7 +84,8 @@ final class Kernel {
     private static State boot(Context c, boolean safe) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) {
-            if (Device.current(c).ios()) WifiLink.start(c);
+            if (Device.current(c).wifiBridge()) WifiLink.start(c);
+            if (Device.current(c).ios()) HostBluetooth.start(c);
             return State.RUNNING;
         }
         gpuRequired = false;
@@ -99,18 +98,20 @@ final class Kernel {
             Device current = Device.current(c);
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             if ((current == Device.PHONE || current == Device.MAC) && video == null)
-                video = VideoDecoderLink.reattach(home(c));
-            if (current.ios()) {
+                video = VideoDecoderLink.reattach(home(c), current == Device.MAC);
+            if (current.wifiBridge()) {
                 final int reattachBoot;
                 synchronized (bootLock) {
                     reattachBoot = ++generation;
                 }
                 WifiLink.start(c);
+                if (current.ios()) HostBluetooth.start(c);
                 watchReattached(c.getApplicationContext(), reattachBoot);
             }
             return State.RUNNING;
         }
         WifiLink.stop();
+        HostBluetooth.stop();
         synchronized (bootLock) {
             killAll();  // what is left of a boot that no longer serves the panel
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
@@ -121,7 +122,7 @@ final class Kernel {
         Device device = Device.current(c);
         java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
         if (device != Device.PHONE) extra = BootStats.withoutPhonePackageFlags(extra);
-        java.util.List<String> decoders = takeDecoderOptions(extra);
+        java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
         SafeModeNotice.forget(c);
@@ -150,9 +151,16 @@ final class Kernel {
         cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
-        if (device.ios()) {
+        if (device.wifiBridge()) {
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
+            Keyboard.bootArguments(cmd);
+            MouseState.bootArguments(cmd, Mouse.devices());
+            Gamepad.bootArguments(cmd);
+        }
+        if (device.ios()) {
+            cmd.add("--bt-socket");
+            cmd.add(HostBluetooth.socketPath(c).getPath());
         }
         // Read once so a change during startup takes effect on the next boot.
         File root = new File(home, "root");
@@ -274,9 +282,8 @@ final class Kernel {
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
-        if (device == Device.MAC) decoders.remove("--hevc-decoder");
         if (device == Device.PHONE || device == Device.MAC) {
-            video = VideoDecoderLink.forBoot(home, !decoders.isEmpty());
+            video = VideoDecoderLink.forBoot(home, decoders, device == Device.MAC);
             if (video != null) cmd.addAll(beforeExtra, decoders);
         }
         try {
@@ -298,10 +305,11 @@ final class Kernel {
             Log.i(TAG, "booted: " + ikernel);
             BatteryLink.poke();
             TorchLink.poke();
-            if (device.ios()) {
+            if (device.wifiBridge()) {
                 WifiLink.start(c);
                 WifiLink.poke();
             }
+            if (device.ios()) HostBluetooth.start(c);
             watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
@@ -312,11 +320,12 @@ final class Kernel {
 
     // Extract these value-less flags before parsing serial, panel and GPU options.
     // A value or an argument to a guest executable is not a request to start a listener.
-    private static java.util.List<String> takeDecoderOptions(java.util.List<String> args) {
+    private static java.util.List<String> takeDecoderOptions(java.util.List<String> args, boolean mac) {
         java.util.List<String> requested = new java.util.ArrayList<>();
         for (int i = 0; i < args.size() && args.get(i).startsWith("-"); ) {
-            if (AVC_DECODER.equals(args.get(i)) || HEVC_DECODER.equals(args.get(i))) {
-                requested.add(args.remove(i));
+            if (BootStats.decoderFlag(args.get(i))) {
+                String flag = args.remove(i);
+                if (mac || "--avc-decoder".equals(flag) || "--hevc-decoder".equals(flag)) requested.add(flag);
             } else i += BootStats.optionWidth(args.get(i));
         }
         return requested;
@@ -442,6 +451,7 @@ final class Kernel {
     static synchronized void switchTo(Context c, Device d) {
         BackgroundService.stop();
         WifiLink.stop();
+        HostBluetooth.stop();
         ExitReport.finish();
         killAll();
         stats = null;
@@ -496,18 +506,22 @@ final class Kernel {
         AndroidFolder.stop(d);
         if (d == Device.current(c)) {
             WifiLink.stop();
+            HostBluetooth.stop();
             switchTo(c, d);
         }
         File home = d.home(c), trash = trash(c);
         trash.mkdirs();
         boolean moved = true;
-        for (String name : new String[] {"root", "root.new", "firmware", "pending-shares"}) {
+        for (String name : new String[] {"root", "root.new", "firmware", "pending-shares", "mac-apps.new"}) {
+            if (d != Device.MAC && name.equals("mac-apps.new")) continue;
             File f = new File(home, name);
             if (!f.exists()) continue;
             File to = new File(trash, d.model + "-" + name + "-" + System.nanoTime());
             if (!f.renameTo(to)) {
                 Log.w(TAG, "cannot move " + f + " aside");
                 moved = false;
+            } else if (d == Device.MAC && name.equals("root")) {
+                IosFiles.rootsChanged(c);
             }
         }
         return moved;
@@ -686,11 +700,17 @@ final class Kernel {
                     stillCurrentProcess = (process == p);
                     if (stillCurrentProcess) process = null;
                 }
-                if (stillCurrentProcess) WifiLink.stop();
+                if (stillCurrentProcess) {
+                    WifiLink.stop();
+                    HostBluetooth.stop();
+                }
                 return;
             }
             if (unexpectedExit) {
-                report(boot, WifiLink::stop);
+                report(boot, () -> {
+                    WifiLink.stop();
+                    HostBluetooth.stop();
+                });
                 return;  // killed, crashed, or stopped by the app: the boot watcher's to report
             }
             shutdown();
@@ -765,6 +785,7 @@ final class Kernel {
                         ++generation;
                     }
                     WifiLink.stop();
+                    HostBluetooth.stop();
                     return;
                 }
             }
@@ -777,6 +798,7 @@ final class Kernel {
     static synchronized void shutdown() {
         BackgroundService.stop();
         WifiLink.stop();
+        HostBluetooth.stop();
         ExitReport.finish();
         TorchLink.turnOff();
         killAll();

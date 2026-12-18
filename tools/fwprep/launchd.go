@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"syscall"
 
 	"github.com/blacktop/go-plist"
@@ -18,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v30\n"
+const launchdPruneVersion = "p1-2-v31\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -187,7 +188,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.biomesyncd",
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
-	"com.apple.gamepolicyd",
 	"com.apple.passd",
 	"com.apple.seserviced",
 	"com.apple.frauddefensed",
@@ -357,6 +357,8 @@ var accountServiceLabels = []string{
 //	connections, such as an iAP2 GPS receiver. Keep the Mach services on demand without
 //	starting any of the hardware transports at boot.
 var launchdReenabledLabels = append([]string{
+	// GPUserExperienceProxy needs GamePolicy to complete gamecontrollerd's Home action.
+	"com.apple.gamepolicyd",
 	"com.apple.accessoryd",
 	"com.apple.biomed",
 	"com.apple.searchd",
@@ -520,6 +522,29 @@ func validBinaryPlist(path string) bool {
 	return true
 }
 
+// A pruned cache may contain only our jobs. It is not a firmware source.
+func hasNativeJobs(jobs map[string]any) bool {
+	for key, raw := range jobs {
+		if _, ok := raw.(map[string]any); ok && !strings.HasPrefix(key, "/System/Library/LaunchDaemons/dev.idroid.") {
+			return true
+		}
+	}
+	return false
+}
+
+func binaryLaunchdJobs(path string) (map[string]any, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) < 8 || string(raw[:8]) != "bplist00" {
+		return nil, false
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return nil, false
+	}
+	jobs, ok := doc["LaunchDaemons"].(map[string]any)
+	return jobs, ok
+}
+
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
@@ -538,9 +563,17 @@ func pruneLaunchdCache(root string) error {
 	}
 	var raw []byte
 	var doc map[string]any
+	stamp, stampErr := os.ReadFile(stampPath)
+	if stampErr != nil && !os.IsNotExist(stampErr) {
+		return fmt.Errorf("read .launchd.pruned: %w", stampErr)
+	}
+	current := stampErr == nil && string(stamp) == launchdPruneVersion
+	watch := isWatch(root)
 	if origErr == nil {
-		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion && validBinaryPlist(cachePath) {
-			return nil
+		if current {
+			if jobs, ok := binaryLaunchdJobs(cachePath); ok && (watch || hasNativeJobs(jobs)) {
+				return nil
+			}
 		}
 		var err error
 		raw, err = os.ReadFile(origPath)
@@ -548,7 +581,11 @@ func pruneLaunchdCache(root string) error {
 			return fmt.Errorf("read launchd.plist.orig: %w", err)
 		}
 		if _, err := plist.Unmarshal(raw, &doc); err != nil {
-			return fmt.Errorf("unmarshal launchd.plist: %w", err)
+			return fmt.Errorf("unmarshal launchd.plist.orig: %w", err)
+		}
+		jobs, ok := doc["LaunchDaemons"].(map[string]any)
+		if !ok || (!watch && !hasNativeJobs(jobs)) {
+			return fmt.Errorf("launchd.plist.orig has no usable LaunchDaemons; restore the matching firmware's original and retry")
 		}
 	} else if os.IsNotExist(origErr) {
 		if cacheErr != nil {
@@ -563,8 +600,13 @@ func pruneLaunchdCache(root string) error {
 			return fmt.Errorf("unmarshal launchd.plist: %w", err)
 		}
 		// Do not make an incomplete input the permanent source for later retries.
-		if _, ok := doc["LaunchDaemons"].(map[string]any); !ok {
+		_, ok := doc["LaunchDaemons"].(map[string]any)
+		if !ok {
 			return fmt.Errorf("launchd.plist has no LaunchDaemons dictionary")
+		}
+		// A stamp of any version identifies a reused, already-pruned live table.
+		if stampErr == nil {
+			return fmt.Errorf("launchd.plist.orig is missing; restore the matching firmware's original and retry")
 		}
 		if err := writeFileAtomic(origPath, raw); err != nil {
 			return fmt.Errorf("backup launchd.plist: %w", err)
@@ -573,8 +615,10 @@ func pruneLaunchdCache(root string) error {
 		return origErr
 	}
 
-	watch := isWatch(root)
 	pruneLaunchdDocFor(doc, watch)
+	if jobs, ok := doc["LaunchDaemons"].(map[string]any); origErr == nil && !watch && (!ok || !hasNativeJobs(jobs)) {
+		return fmt.Errorf("launchd.plist.orig has no usable LaunchDaemons after pruning; restore the matching firmware's original and retry")
+	}
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this. (They are built for the phone's system.)
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
@@ -704,6 +748,9 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
+const btJobKey = "/System/Library/LaunchDaemons/dev.idroid.bt.plist"
+const stockBtJobKey = "/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"
+const btGeneralService = "com.apple.server.bluetooth.general.xpc"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 func installerJob() map[string]any {
@@ -728,18 +775,32 @@ func locationJob() map[string]any {
 	}
 }
 
-// Bump whenever installerJob, locationJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v1"
+func btJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.bt",
+		"ProgramArguments": []any{"/usr/libexec/idroid-bt"},
+		"UserName":         "mobile",
+		"MachServices": map[string]any{
+			btGeneralService: true,
+		},
+		"RunAtLoad": true,
+		"KeepAlive": true,
+	}
+}
+
+// Bump whenever installerJob, locationJob, btJob, or the DNS job definition changes.
+const ownJobsStampVersion = "own-v2"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
 	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
+	_, btErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-bt"))
 	var ino uint64
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		ino = sys.Ino
 	}
-	return fmt.Sprintf("%s dns=%t loc=%t size=%d mtime=%d ino=%d\n",
-		ownJobsStampVersion, dnsErr == nil, locErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
+	return fmt.Sprintf("%s dns=%t loc=%t bt=%t size=%d mtime=%d ino=%d\n",
+		ownJobsStampVersion, dnsErr == nil, locErr == nil, btErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
 }
 
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
@@ -834,10 +895,26 @@ func ownJobs(root string, lds map[string]any) bool {
 		delete(lds, locationJobKey)
 		changed = true
 	}
+	// The Bluetooth bridge daemon (guest/bt), where the app has put it there (and
+	// bluetoothd then gives up com.apple.server.bluetooth.general.xpc while retaining
+	// its other services).
+	stockBt, _ := lds[stockBtJobKey].(map[string]any)
+	btServices, _ := stockBt["MachServices"].(map[string]any)
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-bt"))
+	if err == nil && btServices != nil {
+		job := btJob()
+		changed = changed || btServices[btGeneralService] != nil || !reflect.DeepEqual(lds[btJobKey], job)
+		delete(btServices, btGeneralService)
+		lds[btJobKey] = job
+	} else if os.IsNotExist(err) && lds[btJobKey] != nil && btServices != nil {
+		delete(lds, btJobKey)
+		btServices[btGeneralService] = true
+		changed = true
+	}
 	return changed
 }
 
-func jobCmd(args []string) error {
+func jobCmd(args []string) (result error) {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
@@ -846,8 +923,8 @@ func jobCmd(args []string) error {
 		usage()
 	}
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
-	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, the DNS bridge
-	// job (after cache repairs, which may re-prune launchd from .orig), and the login
+	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, our Mac
+	// jobs (after cache repairs, which may re-prune launchd from .orig), and the login
 	// background and password hint for older roots.
 	if isMac(*root) {
 		if err := refreshMacLaunchd(*root); err != nil {
@@ -856,11 +933,14 @@ func jobCmd(args []string) error {
 		if err := refreshMacCachePatches(*root); err != nil {
 			return err
 		}
-		if err := ensureMacDNSJob(*root); err != nil {
+		if err := ensureMacGuestJobs(*root); err != nil {
 			return err
 		}
 		if err := ensureMacDisplayOverride(*root); err != nil {
 			return err
+		}
+		if err := enableMacApps(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot enable macOS Apps: %v\n", err)
 		}
 		// Like Wi-Fi on iOS: a damaged preferences file must not stop the boot.
 		if err := syncMacEthernet(*root); err != nil {
@@ -915,14 +995,19 @@ func jobCmd(args []string) error {
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
+	if errors.Is(stageErr, errLaunchIndex) {
+		indexErr := stageErr
+		defer func() { result = errors.Join(indexErr, result) }()
+		stageErr = nil // Keep current independent package and daemon maintenance.
+	}
 	if stageErr != nil || jobErr != nil || packagesErr != nil {
 		return errors.Join(packagesErr, stageErr, jobErr)
 	}
 	if err := refreshCachePatches(*root); err != nil {
-		return err
+		return errors.Join(err, ensureOwnJobs(*root))
 	}
 	if err := refreshSoftPacga(*root, pacgaByCore); err != nil {
-		return err
+		return errors.Join(err, ensureOwnJobs(*root))
 	}
 	if !isWatch(*root) {
 		// Wi-Fi registration can retry next boot. A damaged preferences
